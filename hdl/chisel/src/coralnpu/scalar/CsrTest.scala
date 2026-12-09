@@ -335,6 +335,64 @@ class CsrSpec extends AnyFreeSpec with ChiselSim {
     }
   }
 
+  "HPM CSRs are read-only zero" in {
+    simulate(new Csr(p)) { dut =>
+      initDut(dut)
+      dut.clock.step()
+
+      dut.io.req.valid.poke(true.B)
+      dut.io.req.bits.addr.poke(5.U)
+      dut.io.req.bits.rs1.poke(6.U)
+      dut.io.rs1.data.poke("hffffffff".U)
+      for (index <- Seq(0x323, 0x33f, 0xb03, 0xb1f, 0xb83, 0xb9f)) {
+        dut.io.req.bits.op.poke(CsrOp.CSRRW)
+        dut.io.req.bits.index.poke(index.U)
+        dut.clock.step()
+        assert(dut.io.rd.bits.data.peek().litValue == 0, f"0x$index%x must read 0")
+        assert(dut.io.trace.valid.peek().litToBoolean, f"0x$index%x is in R/W space")
+        assert(dut.io.trace.data.peek().litValue == 0, f"0x$index%x trace data must be 0")
+        dut.io.req.bits.op.poke(CsrOp.CSRRS)
+        dut.io.req.bits.rs1.poke(0.U)
+        dut.clock.step()
+        assert(dut.io.rd.bits.data.peek().litValue == 0, f"0x$index%x must ignore writes")
+        dut.io.req.bits.rs1.poke(6.U)
+      }
+      dut.io.req.valid.poke(false.B)
+      dut.clock.step()
+    }
+  }
+
+  "vcsr aliases vxrm and vxsat" in {
+    simulate(new Csr(p)) { dut =>
+      initDut(dut)
+      dut.clock.step()
+
+      // Read: vxrm in bits 2:1, vxsat in bit 0.
+      dut.io.rvv.get.vxrm.poke(2.U)
+      dut.io.rvv.get.vxsat.poke(true.B)
+      dut.io.req.valid.poke(true.B)
+      dut.io.req.bits.op.poke(CsrOp.CSRRS)
+      dut.io.req.bits.index.poke(0x00f.U)
+      dut.io.req.bits.addr.poke(5.U)
+      dut.io.req.bits.rs1.poke(0.U)
+      dut.clock.step()
+      assert(dut.io.rd.bits.data.peek().litValue == 5, "vcsr must read {vxrm, vxsat} = 0b101")
+
+      // Write: csrw vcsr, 0b011 sets vxrm = 1 and vxsat = 1.
+      dut.io.req.bits.op.poke(CsrOp.CSRRW)
+      dut.io.req.bits.rs1.poke(6.U)
+      dut.io.rs1.data.poke(3.U)
+      dut.clock.step()
+      assert(dut.io.rvv.get.vxrm_write.valid.peek().litToBoolean)
+      assert(dut.io.rvv.get.vxrm_write.bits.peek().litValue == 1)
+      assert(dut.io.rvv.get.vxsat_write.valid.peek().litToBoolean)
+      assert(dut.io.rvv.get.vxsat_write.bits.peek().litValue == 1)
+      assert(dut.io.trace.data.peek().litValue == 3, "vcsr trace data must be 0b011")
+      dut.io.req.valid.poke(false.B)
+      dut.clock.step()
+    }
+  }
+
   "BRU Trap mtval Behavior" in {
     simulate(new Bru(p, first = true)) { dut =>
       dut.io.req.valid.poke(false.B)
