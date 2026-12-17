@@ -104,6 +104,15 @@ object CsrAddress extends ChiselEnum {
   val KSCM2         = Value(0xfcc.U(12.W))
   val KSCM3         = Value(0xfd0.U(12.W))
   val KSCM4         = Value(0xfd4.U(12.W))
+
+  // The privileged specification requires mhpmevent3-31 (0x323-0x33F), mhpmcounter3-31
+  // (0xB03-0xB1F) and, for RV32, mhpmcounter3h-31h (0xB83-0xB9F). CoralNPU implements them
+  // as read-only zero: they decode as valid CSRs, read 0 and ignore writes.
+  def isHpm(index: UInt, xlen: Int): Bool = {
+    def inRange(lo: Int, hi: Int): Bool = index >= lo.U && index <= hi.U
+    inRange(0x323, 0x33f) || inRange(0xb03, 0xb1f) ||
+    (if (xlen == 32) inRange(0xb83, 0xb9f) else false.B)
+  }
 }
 
 object CsrMode extends ChiselEnum {
@@ -397,7 +406,8 @@ class Csr(p: Parameters) extends Module {
 
   // Decode the Index.
   val (csr_address, csr_address_valid) = CsrAddress.safe(req.bits.index)
-  assert(!(req.valid && !csr_address_valid))
+  val hpmEn                            = CsrAddress.isHpm(req.bits.index, p.xlen)
+  assert(!(req.valid && !csr_address_valid && !hpmEn))
   val fflagsEn        = csr_address === CsrAddress.FFLAGS
   val frmEn           = csr_address === CsrAddress.FRM
   val fcsrEn          = csr_address === CsrAddress.FCSR
@@ -973,7 +983,8 @@ class Csr(p: Parameters) extends Module {
       frmEn           -> frmWord(localWdata(frm)),
       fcsrEn          -> fcsrWord(fcsr_w),
       tdata1En        -> LegalizeTdata1(wdata).asWord,
-      tinfoEn         -> tinfo
+      tinfoEn         -> tinfo,
+      hpmEn           -> 0.U
     ) ++ Option
       .when(p.enableRvv) {
         Seq(
