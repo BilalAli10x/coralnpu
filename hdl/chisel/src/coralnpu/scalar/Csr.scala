@@ -52,6 +52,7 @@ object CsrAddress extends ChiselEnum {
   val VSTART        = Value(0x008.U(12.W))
   val VXSAT         = Value(0x009.U(12.W))
   val VXRM          = Value(0x00a.U(12.W))
+  val VCSR          = Value(0x00f.U(12.W))
   val MSTATUS       = Value(0x300.U(12.W))
   val MISA          = Value(0x301.U(12.W))
   val MIE           = Value(0x304.U(12.W))
@@ -103,6 +104,15 @@ object CsrAddress extends ChiselEnum {
   val KSCM2         = Value(0xfcc.U(12.W))
   val KSCM3         = Value(0xfd0.U(12.W))
   val KSCM4         = Value(0xfd4.U(12.W))
+
+  // The privileged specification requires mhpmevent3-31 (0x323-0x33F), mhpmcounter3-31
+  // (0xB03-0xB1F) and, for RV32, mhpmcounter3h-31h (0xB83-0xB9F). CoralNPU implements them
+  // as read-only zero: they decode as valid CSRs, read 0 and ignore writes.
+  def isHpm(index: UInt, xlen: Int): Bool = {
+    def inRange(lo: Int, hi: Int): Bool = index >= lo.U && index <= hi.U
+    inRange(0x323, 0x33f) || inRange(0xb03, 0xb1f) ||
+    (if (xlen == 32) inRange(0xb83, 0xb9f) else false.B)
+  }
 }
 
 object CsrMode extends ChiselEnum {
@@ -396,7 +406,8 @@ class Csr(p: Parameters) extends Module {
 
   // Decode the Index.
   val (csr_address, csr_address_valid) = CsrAddress.safe(req.bits.index)
-  assert(!(req.valid && !csr_address_valid))
+  val hpmEn = CsrAddress.isHpm(req.bits.index, p.xlen)
+  assert(!(req.valid && !csr_address_valid && !hpmEn))
   val fflagsEn        = csr_address === CsrAddress.FFLAGS
   val frmEn           = csr_address === CsrAddress.FRM
   val fcsrEn          = csr_address === CsrAddress.FCSR
@@ -405,6 +416,7 @@ class Csr(p: Parameters) extends Module {
   val vtypeEn         = Option.when(p.enableRvv) { csr_address === CsrAddress.VTYPE }
   val vxrmEn          = Option.when(p.enableRvv) { csr_address === CsrAddress.VXRM }
   val vxsatEn         = Option.when(p.enableRvv) { csr_address === CsrAddress.VXSAT }
+  val vcsrEn          = Option.when(p.enableRvv) { csr_address === CsrAddress.VCSR }
   val mstatusEn       = csr_address === CsrAddress.MSTATUS
   val misaEn          = csr_address === CsrAddress.MISA
   val mieEn           = csr_address === CsrAddress.MIE
@@ -531,6 +543,8 @@ class Csr(p: Parameters) extends Module {
     Cat(0.U((p.xlen - log2Ceil(p.rvvVlen)).W), v(log2Ceil(p.rvvVlen) - 1, 0))
   private def vxrmWord(v: UInt): UInt  = Cat(0.U((p.xlen - 2).W), v(1, 0))
   private def vxsatWord(v: UInt): UInt = Cat(0.U((p.xlen - 1).W), v(0))
+  // vcsr: vxrm in bits 2:1, vxsat in bit 0.
+  private def vcsrWord(v: UInt): UInt = Cat(0.U((p.xlen - 3).W), v(2, 0))
   private def mepcWord(v: UInt): UInt  =
     Cat(v(p.programCounterBits - 1, 2), 0.U(2.W))
 
@@ -597,6 +611,7 @@ class Csr(p: Parameters) extends Module {
             vtypeEn.get  -> io.rvv.get.vtype,
             vxrmEn.get   -> vxrmWord(io.rvv.get.vxrm),
             vxsatEn.get  -> vxsatWord(io.rvv.get.vxsat),
+            vcsrEn.get   -> vcsrWord(Cat(io.rvv.get.vxrm, io.rvv.get.vxsat)),
             vlenbEn.get  -> p.rvvVlenb.U(p.xlen.W) // Vector length in Bytes
           )
         }
@@ -643,7 +658,8 @@ class Csr(p: Parameters) extends Module {
   }
 
   val rvv_dirty_event = Option.when(p.enableRvv) {
-    (is_csr_write && (vstartEn.get || vxrmEn.get || vxsatEn.get || vlEn.get || vtypeEn.get)) ||
+    (is_csr_write &&
+      (vstartEn.get || vxrmEn.get || vxsatEn.get || vcsrEn.get || vlEn.get || vtypeEn.get)) ||
     io.rvv.get.fflags.valid ||
     io.rvv_dirty.get ||
     (if (p.enableVme) io.vme_vs_dirty.get else false.B)
@@ -720,9 +736,9 @@ class Csr(p: Parameters) extends Module {
   if (p.enableRvv) {
     io.rvv.get.vstart_write.valid := req.valid && vstartEn.get
     io.rvv.get.vstart_write.bits  := wdata(log2Ceil(p.rvvVlen) - 1, 0)
-    io.rvv.get.vxrm_write.valid   := req.valid && vxrmEn.get
-    io.rvv.get.vxrm_write.bits    := wdata(1, 0)
-    io.rvv.get.vxsat_write.valid  := req.valid && vxsatEn.get
+    io.rvv.get.vxrm_write.valid   := req.valid && (vxrmEn.get || vcsrEn.get)
+    io.rvv.get.vxrm_write.bits    := Mux(vcsrEn.get, wdata(2, 1), wdata(1, 0))
+    io.rvv.get.vxsat_write.valid  := req.valid && (vxsatEn.get || vcsrEn.get)
     io.rvv.get.vxsat_write.bits   := wdata(0)
   }
 
@@ -965,11 +981,13 @@ class Csr(p: Parameters) extends Module {
       frmEn           -> frmWord(localWdata(frm)),
       fcsrEn          -> fcsrWord(fcsr_w),
       tdata1En        -> LegalizeTdata1(wdata).asWord,
-      tinfoEn         -> tinfo
+      tinfoEn         -> tinfo,
+      hpmEn           -> 0.U
     ) ++ Seq(
       vstartEn.map(_ -> vstartWord(wdata)),
       vxrmEn.map(_ -> vxrmWord(wdata)),
-      vxsatEn.map(_ -> vxsatWord(wdata))
+      vxsatEn.map(_ -> vxsatWord(wdata)),
+      vcsrEn.map(_ -> vcsrWord(wdata))
     ).flatten
   )
 
